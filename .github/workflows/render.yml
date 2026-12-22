@@ -1,0 +1,113 @@
+name: Render 10s dau - No ban than 500k
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: "So khung moi may (306 khung, toi da 20 may)"
+        default: "16"
+permissions:
+  contents: read
+  actions: write
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giai nen, kiem tra file, chia khung
+        id: p
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          python3 project/build.py check
+          M=$(python3 project/build.py plan "$CHUNK")
+          echo "$M"
+          echo "matrix=$M" >> "$GITHUB_OUTPUT"
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Giai nen va cai dat
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fonts-dejavu-extra
+          cd project/engine
+          npm ci --no-audit --no-fund
+          npx --no-install playwright-core install --with-deps chromium
+      - name: Render khung ${{ matrix.a }} - ${{ matrix.b }}
+        env:
+          A: ${{ matrix.a }}
+          B: ${{ matrix.b }}
+          ID: ${{ matrix.id }}
+        run: |
+          set -uo pipefail
+          mkdir -p parts
+          M=$(( (A + B) / 2 ))
+          OUT="$PWD/parts"
+          cd project/engine
+          node run.mjs moat.html film "$OUT/part_${ID}_0.mp4" "$A" "$M" > ../../log0.txt 2>&1 & P0=$!
+          node run.mjs moat.html film "$OUT/part_${ID}_1.mp4" "$M" "$B" > ../../log1.txt 2>&1 & P1=$!
+          R0=0; R1=0
+          wait "$P0" || R0=$?
+          wait "$P1" || R1=$?
+          cd ../..
+          for k in 0 1; do echo "== log $k"; grep -v "404" "log$k.txt" | tail -n 25 || true; done
+          if [ "$R0" -ne 0 ] || [ "$R1" -ne 0 ]; then echo "Render loi: $R0 $R1"; exit 1; fi
+          python3 project/build.py count "parts/part_${ID}_0.mp4" "$((M - A))"
+          python3 project/build.py count "parts/part_${ID}_1.mp4" "$((B - M))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.id }}
+          path: parts/*.mp4
+          if-no-files-found: error
+          retention-days: 3
+  merge:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Ghep hinh va tieng
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 project/build.py list parts "$CHUNK" list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy silent.mp4
+          python3 project/build.py count silent.mp4 306
+          ffmpeg -v error -y -i silent.mp4 -i project/audio/mix.wav -map 0:v -map 1:a -c:v libx264 -preset slow -crf 17 -maxrate 20M -bufsize 30M -pix_fmt yuv420p -r 30 -c:a aac -b:a 192k -t 10.2 -movflags +faststart final_tmp.mp4
+          mv final_tmp.mp4 No_ban_than_500k_10s_dau.mp4
+          python3 project/build.py count No_ban_than_500k_10s_dau.mp4 306 || echo "::warning::lech so khung"
+          ls -la No_ban_than_500k_10s_dau.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: VIDEO-No-ban-than-500k-10s-dau
+          path: No_ban_than_500k_10s_dau.mp4
+          if-no-files-found: warn
+      - name: Don cac doan tam
+        uses: geekyeggo/delete-artifact@v5
+        continue-on-error: true
+        with:
+          name: part-*
